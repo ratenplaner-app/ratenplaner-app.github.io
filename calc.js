@@ -1,15 +1,23 @@
-// Rechenlogik: feste Monatsraten ohne Zinsen.
-// Ein Monat wird als Schlüssel "YYYY-MM" geführt. Beträge in Cent (Ganzzahlen),
-// damit keine Rundungsfehler entstehen.
-
-export function monthKey(date) {
-  const d = typeof date === 'string' ? parseDate(date) : date;
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-}
+// Rechenlogik für Zahlungspläne.
+// Jedes Objekt hat einen Plan: Liste aus Fälligkeiten { id, date "YYYY-MM-DD", amount (Cent), label, type }.
+// type: 'price' (Kaufpreis) oder 'maint' (Wartung).
+// Zahlungen: { id, objectId, kind: 'rate' | 'extra', amount, date, itemId? }.
+//   'rate'  = eine Fälligkeit bezahlt (itemId zeigt auf den Plan-Eintrag)
+//   'extra' = Sondertilgung; sie kürzt die letzten offenen Fälligkeiten (item.cuts[paymentId]).
+// Beträge in Cent (Ganzzahlen), damit keine Rundungsfehler entstehen.
 
 export function parseDate(iso) {
   const [y, m, d] = iso.split('-').map(Number);
   return new Date(y, m - 1, d || 1);
+}
+
+export function toISO(date) {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+}
+
+export function monthKey(date) {
+  const d = typeof date === 'string' ? parseDate(date) : date;
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
 }
 
 export function addMonths(key, n) {
@@ -24,131 +32,190 @@ export function monthDiff(a, b) {
   return (yb * 12 + mb) - (ya * 12 + ma);
 }
 
-// Fälligkeitsdatum eines Monats; Tag 31 im Februar wird zum letzten Tag.
-export function dueDate(key, dueDay) {
+// Datum plus n Monate; der 31. wird im kürzeren Monat zum letzten Tag.
+export function addMonthsISO(iso, n, day) {
+  const d = parseDate(iso);
+  const want = day || d.getDate();
+  const key = addMonths(monthKey(d), n);
   const [y, m] = key.split('-').map(Number);
   const last = new Date(y, m, 0).getDate();
-  return new Date(y, m - 1, Math.min(dueDay, last));
+  return toISO(new Date(y, m - 1, Math.min(want, last)));
 }
 
-export function toISO(date) {
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+const startOfDay = d => new Date(d.getFullYear(), d.getMonth(), d.getDate());
+
+export function effective(item) {
+  const cut = Object.values(item.cuts || {}).reduce((s, x) => s + x, 0);
+  return Math.max(0, item.amount - cut);
+}
+
+export function sortedPlan(obj) {
+  return obj.plan.map((it, i) => ({ it, i }))
+    .sort((a, b) => a.it.date.localeCompare(b.it.date) || a.i - b.i)
+    .map(x => x.it);
 }
 
 export function paymentsOf(obj, payments) {
   return payments.filter(p => p.objectId === obj.id);
 }
 
+export function paidItemIds(obj, payments) {
+  return new Set(paymentsOf(obj, payments).filter(p => p.kind === 'rate').map(p => p.itemId));
+}
+
+export function total(obj) {
+  return obj.plan.reduce((s, it) => s + it.amount, 0);
+}
+
 export function paidTotal(obj, payments) {
   return paymentsOf(obj, payments).reduce((s, p) => s + p.amount, 0);
 }
 
+// Offene Fälligkeiten in Datumsreihenfolge, mit dem noch offenen Betrag.
+export function openItems(obj, payments) {
+  const paid = paidItemIds(obj, payments);
+  return sortedPlan(obj).filter(it => !paid.has(it.id)).map(it => ({ ...it, open: effective(it) })).filter(it => it.open > 0);
+}
+
 export function rest(obj, payments) {
-  return Math.max(0, obj.total - paidTotal(obj, payments));
-}
-
-// Ab diesem Monat führt die App Buch. Frühere Monate sind über
-// "bisher bezahlt" abgedeckt.
-export function startMonth(obj) {
-  const first = monthKey(obj.firstDate);
-  return monthDiff(first, obj.trackFrom) > 0 ? obj.trackFrom : first;
-}
-
-function rateMonths(obj, payments) {
-  return new Set(paymentsOf(obj, payments).filter(p => p.kind === 'rate').map(p => p.month));
-}
-
-// Restplan: welche Monate noch eine Rate brauchen, mit Betrag.
-export function schedule(obj, payments) {
-  let left = rest(obj, payments);
-  const paid = rateMonths(obj, payments);
-  const out = [];
-  let key = startMonth(obj);
-  let guard = 0;
-  while (left > 0 && guard < 1200) {
-    if (!paid.has(key)) {
-      const amount = Math.min(obj.rate, left);
-      out.push({ month: key, amount });
-      left -= amount;
-    }
-    key = addMonths(key, 1);
-    guard++;
-  }
-  return out;
-}
-
-export function endMonth(obj, payments) {
-  const s = schedule(obj, payments);
-  return s.length ? s[s.length - 1].month : null;
+  return openItems(obj, payments).reduce((s, it) => s + it.open, 0);
 }
 
 export function progress(obj, payments) {
-  return obj.total > 0 ? Math.min(1, paidTotal(obj, payments) / obj.total) : 0;
+  const t = total(obj);
+  return t > 0 ? Math.min(1, Math.max(0, 1 - rest(obj, payments) / t)) : 0;
 }
 
-// Status eines Objekts in einem bestimmten Monat.
-export function monthStatus(obj, payments, key, today = new Date()) {
-  const ratePay = paymentsOf(obj, payments).find(p => p.kind === 'rate' && p.month === key);
-  if (ratePay) return { status: 'paid', amount: ratePay.amount, payment: ratePay };
-  const entry = schedule(obj, payments).find(s => s.month === key);
-  if (!entry) return { status: 'none', amount: 0 };
-  const due = dueDate(key, obj.dueDay);
-  const todayStart = new Date(today.getFullYear(), today.getMonth(), today.getDate());
-  return { status: due < todayStart ? 'overdue' : 'open', amount: entry.amount, due };
+export function nextItem(obj, payments) {
+  return openItems(obj, payments)[0] || null;
+}
+
+export function lastItem(obj, payments) {
+  return openItems(obj, payments).at(-1) || null;
+}
+
+export function itemStatus(obj, payments, item, today = new Date()) {
+  const pay = paymentsOf(obj, payments).find(p => p.kind === 'rate' && p.itemId === item.id);
+  if (pay) return { status: 'paid', amount: pay.amount, payment: pay };
+  const open = effective(item);
+  if (open <= 0) return { status: 'covered', amount: 0 };
+  return { status: parseDate(item.date) < startOfDay(today) ? 'overdue' : 'open', amount: open };
 }
 
 export function overdue(obj, payments, today = new Date()) {
-  const todayStart = new Date(today.getFullYear(), today.getMonth(), today.getDate());
-  return schedule(obj, payments).filter(s => dueDate(s.month, obj.dueDay) < todayStart);
+  const t = startOfDay(today);
+  return openItems(obj, payments).filter(it => parseDate(it.date) < t);
 }
 
-// Was würde eine Sondertilgung am Enddatum ändern?
+// Alle Fälligkeiten eines Monats über alle Objekte.
+export function itemsInMonth(objects, payments, key, today = new Date()) {
+  const out = [];
+  for (const o of objects) {
+    for (const it of sortedPlan(o)) {
+      if (monthKey(it.date) !== key) continue;
+      const st = itemStatus(o, payments, it, today);
+      if (st.status !== 'covered') out.push({ o, it, ...st });
+    }
+  }
+  return out.sort((a, b) => a.it.date.localeCompare(b.it.date));
+}
+
+// Sondertilgung: von der letzten offenen Fälligkeit rückwärts kürzen. Ändert obj.plan.
+export function applyExtra(obj, payments, amount, paymentId) {
+  let left = amount;
+  const open = openItems(obj, payments).reverse();
+  for (const o of open) {
+    if (left <= 0) break;
+    const item = obj.plan.find(x => x.id === o.id);
+    const take = Math.min(left, o.open);
+    item.cuts = { ...(item.cuts || {}), [paymentId]: take };
+    left -= take;
+  }
+  return amount - left;
+}
+
+export function removeExtra(obj, paymentId) {
+  for (const it of obj.plan) {
+    if (it.cuts && paymentId in it.cuts) {
+      const { [paymentId]: _, ...restCuts } = it.cuts;
+      it.cuts = restCuts;
+    }
+  }
+}
+
+// Darf die Sondertilgung gelöscht werden? Nicht, wenn eine gekürzte Fälligkeit inzwischen bezahlt ist.
+export function extraRemovable(obj, payments, paymentId) {
+  const paid = paidItemIds(obj, payments);
+  return !obj.plan.some(it => it.cuts && paymentId in it.cuts && paid.has(it.id));
+}
+
 export function simulateExtra(obj, payments, amount) {
-  const sim = [...payments, { objectId: obj.id, kind: 'extra', amount }];
-  const a = schedule(obj, payments), b = schedule(obj, sim);
+  const clone = { ...obj, plan: obj.plan.map(it => ({ ...it, cuts: { ...(it.cuts || {}) } })) };
+  const before = openItems(obj, payments);
+  applyExtra(clone, payments, amount, '__sim');
+  const after = openItems(clone, payments);
   return {
-    before: a.length ? a[a.length - 1].month : null,
-    after: b.length ? b[b.length - 1].month : null,
-    ratesSaved: a.length - b.length
+    before: before.at(-1)?.date || null,
+    after: after.at(-1)?.date || null,
+    itemsSaved: before.length - after.length
   };
 }
 
+// Plan erzeugen: Anzahl Raten mit festem Abstand in Monaten.
+export function generatePlan({ firstDate, amount, count, every = 1, label = 'Rate', startNo = 1, type = 'price' }, makeId) {
+  const day = parseDate(firstDate).getDate();
+  return Array.from({ length: count }, (_, i) => ({
+    id: makeId(),
+    date: addMonthsISO(firstDate, i * every, day),
+    amount,
+    label: `${label} ${startNo + i}`,
+    type
+  }));
+}
+
 export function summary(objects, payments, today = new Date()) {
-  const thisMonth = monthKey(today);
-  let totalRest = 0, totalAll = 0, monthly = 0, lastEnd = null, overdueSum = 0;
+  const byCur = {};
+  let next = null, lastEnd = null;
+  const t = startOfDay(today);
+  const in12 = toISO(new Date(t.getFullYear() + 1, t.getMonth(), t.getDate()));
   for (const o of objects) {
-    const r = rest(o, payments);
-    totalRest += r;
-    totalAll += o.total;
-    const st = monthStatus(o, payments, thisMonth, today);
-    if (st.status !== 'none') monthly += st.amount;
-    const e = endMonth(o, payments);
-    if (e && (!lastEnd || monthDiff(lastEnd, e) > 0)) lastEnd = e;
-    overdueSum += overdue(o, payments, today).reduce((s, x) => s + x.amount, 0);
+    const c = (byCur[o.currency] ||= { total: 0, rest: 0, overdue: 0, next12: 0 });
+    c.total += total(o);
+    const open = openItems(o, payments);
+    for (const it of open) {
+      c.rest += it.open;
+      if (parseDate(it.date) < t) c.overdue += it.open;
+      if (it.date <= in12) c.next12 += it.open;
+    }
+    const n = open.find(it => parseDate(it.date) >= t);
+    if (n && (!next || n.date < next.it.date)) next = { o, it: n };
+    const l = open.at(-1);
+    if (l && (!lastEnd || l.date > lastEnd)) lastEnd = l.date;
   }
-  return { totalRest, totalAll, totalPaid: totalAll - totalRest, monthly, lastEnd, overdueSum };
+  for (const c of Object.values(byCur)) c.paid = c.total - c.rest;
+  return { byCur, next, lastEnd };
 }
 
 // Kalenderdatei (iCalendar) mit allen offenen Fälligkeiten und Erinnerung 3 Tage vorher.
-export function buildICS(objects, payments, fmt) {
+export function buildICS(objects, payments, fmtMoney) {
   const pad = n => String(n).padStart(2, '0');
   const ymd = d => `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}`;
   const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
   const esc = s => String(s).replace(/\\/g, '\\\\').replace(/[,;]/g, m => '\\' + m).replace(/\n/g, '\\n');
   const lines = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Ratenplaner//DE', 'CALSCALE:GREGORIAN', 'METHOD:PUBLISH', 'X-WR-CALNAME:Ratenplaner'];
   for (const o of objects) {
-    for (const s of schedule(o, payments)) {
-      const d = dueDate(s.month, o.dueDay);
+    for (const it of openItems(o, payments)) {
+      const d = parseDate(it.date);
       const next = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1);
-      const title = `Rate ${o.name}: ${fmt(s.amount)}`;
+      const title = `${o.name} – ${it.label}: ${fmtMoney(it.open, o.currency)}`;
       lines.push(
         'BEGIN:VEVENT',
-        `UID:${o.id}-${s.month}@ratenplaner`,
+        `UID:${o.id}-${it.id}@ratenplaner`,
         `DTSTAMP:${stamp}`,
         `DTSTART;VALUE=DATE:${ymd(d)}`,
         `DTEND;VALUE=DATE:${ymd(next)}`,
         `SUMMARY:${esc(title)}`,
-        `DESCRIPTION:${esc(o.recipient ? 'Empfänger: ' + o.recipient : 'Kaufpreis-Rate')}`,
+        `DESCRIPTION:${esc(o.recipient ? 'Empfänger: ' + o.recipient : 'Ratenzahlung')}`,
         'BEGIN:VALARM', 'ACTION:DISPLAY', `DESCRIPTION:${esc(title)}`, 'TRIGGER:-P3D', 'END:VALARM',
         'END:VEVENT'
       );
