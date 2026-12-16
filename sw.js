@@ -1,5 +1,5 @@
 // Offline-Modus: App-Dateien werden zwischengespeichert. Bei neuer Version VERSION erhöhen.
-const VERSION = 'ratenplaner-v3';
+const VERSION = 'ratenplaner-v4';
 const FILES = ['./', 'index.html', 'style.css', 'app.js', 'calc.js', 'store.js', 'fx.js', 'manifest.webmanifest',
   'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png'];
 

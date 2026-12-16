@@ -268,3 +268,7 @@ body.covered { background: var(--accent); }
 .big-out { font-size: 32px; font-weight: 700; color: var(--accent); }
 .quick { width: 100%; border: 0; background: none; padding: 0; text-align: left; }
 .tabs button { max-width: 110px; }
+
+/* Kein Zoomen: nur senkrecht scrollen, kein Doppeltipp-Zoom, kein seitliches Verrutschen */
+html, body { touch-action: pan-y; overflow-x: hidden; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+button, input, select, label, a { touch-action: manipulation; }
